@@ -45,6 +45,11 @@ func buildViews(snap marketdata.Snapshot) []stockView {
 			seen[t] = true
 		}
 	}
+	for ticker := range snap.Quotes {
+		if !seen[ticker] {
+			refs = append(refs, data.StockRef{Ticker: ticker})
+		}
+	}
 
 	views := make([]stockView, 0, len(refs))
 	for _, ref := range refs {

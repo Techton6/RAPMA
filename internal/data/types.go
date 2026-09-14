@@ -17,7 +17,7 @@ type Stock struct {
 	PE          float64
 	EPS         float64
 	DivYieldPct float64
-	MarketCapBn float64 // ₦ billions
+	MarketCapBn float64 
 	AsOf        string  // freshness label, e.g. "15-min delayed · 14:32 WAT"
 }
 

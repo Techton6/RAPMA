@@ -64,6 +64,13 @@ type snapshotResultMsg struct {
 	err  error
 }
 
+// universeResultMsg carries the company list discoverUniverse found —
+// ticker, name, and sector all supplied live by the provider — used to
+// (re)populate data.Universe before the first quote fetch.
+type universeResultMsg struct {
+	refs []data.StockRef
+	err  error
+}
 
 func fetchQuotes(provider marketdata.Provider, tickers []string) tea.Cmd {
 	return func() tea.Msg {
@@ -74,6 +81,38 @@ func fetchQuotes(provider marketdata.Provider, tickers []string) tea.Cmd {
 	}
 }
 
+// discoverUniverse asks the provider which equities actually exist
+// right now, rather than relying on a hand-maintained list. It runs
+// once at startup, before the first quote fetch, since FetchQuotes
+// needs data.TrackedTickers() to be populated to have anything to ask
+// for.
+//
+// This requires the provider to be a CompanyDirectoryProvider (real
+// name/sector, not just prices) — true of NGN Market, the only
+// provider currently wired into New(). If a future provider can't
+// supply that, this is the place to reintroduce a FetchTickers +
+// static-label fallback rather than failing outright.
+func discoverUniverse(provider marketdata.Provider) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		rich, ok := provider.(marketdata.CompanyDirectoryProvider)
+		if !ok {
+			return universeResultMsg{err: fmt.Errorf("the configured market data provider doesn't support company/ticker discovery")}
+		}
+		companies, err := rich.FetchCompanies(ctx)
+		if err != nil {
+			return universeResultMsg{err: err}
+		}
+		refs := make([]data.StockRef, 0, len(companies))
+		for _, c := range companies {
+			refs = append(refs, data.StockRef{Ticker: c.Ticker, Name: c.Name, Sector: c.Sector})
+		}
+		return universeResultMsg{refs: refs}
+	}
+}
+
 // Model is the root application model.
 type Model struct {
 	active        screen
@@ -81,6 +120,9 @@ type Model struct {
 
 	provider marketdata.Provider
 	initErr  error 
+
+	discovering bool  // true while the live ticker list is being fetched from NGX, before any quotes exist to fetch
+	universeErr error // set if ticker discovery itself failed — a harder blocker than a partial quote fetch failure
 
 	snapshot   marketdata.Snapshot
 	fetchErr   error 
@@ -97,12 +139,12 @@ type Model struct {
 }
 
 func New() Model {
-	provider, err := marketdata.NewITickProvider()
+	provider, err := marketdata.NewNGNMarketProvider()
 	return Model{
-		provider:  provider,
-		initErr:   err,
-		loading:   err == nil,
-		dashboard: newDashboardModel(),
+		provider:    provider,
+		initErr:     err,
+		discovering: err == nil,
+		dashboard:   newDashboardModel(),
 		stocks:    newStockLookupModel(),
 		portfolio: newPortfolioModel(),
 		watchlist: newWatchlistModel(),
@@ -116,13 +158,13 @@ func (m Model) Init() tea.Cmd {
 	if m.initErr != nil {
 		return nil
 	}
-	return fetchQuotes(m.provider, data.TrackedTickers())
+	return discoverUniverse(m.provider)
 }
 
 // contentSize returns the height available to the active screen after
 // reserving space for the tab bar and footer.
 func (m Model) contentSize() (int, int) {
-	const chrome = 4 // tab bar (2 lines incl. border) + footer (1) + margin (1)
+	const chrome = 4 
 	h := m.height - chrome
 	if h < 0 {
 		h = 0
@@ -144,6 +186,16 @@ func (m Model) applySnapshot(snap marketdata.Snapshot, err error) Model {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case universeResultMsg:
+		m.discovering = false
+		if msg.err != nil {
+			m.universeErr = msg.err
+			return m, nil
+		}
+		data.SeedUniverseFull(msg.refs)
+		m.loading = true
+		return m, fetchQuotes(m.provider, data.TrackedTickers())
+
 	case snapshotResultMsg:
 		m = m.applySnapshot(msg.snap, msg.err)
 		return m, nil
@@ -172,7 +224,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.active = (m.active - 1 + screenCount) % screenCount
 			return m, nil
 		case key.Matches(msg, keys.Refresh):
-			if m.provider != nil && !m.loading && !m.refreshing {
+			if m.provider == nil || m.discovering {
+				return m, nil
+			}
+			if m.universeErr != nil {
+				m.universeErr = nil
+				m.discovering = true
+				return m, discoverUniverse(m.provider)
+			}
+			if !m.loading && !m.refreshing {
 				m.refreshing = true
 				return m, fetchQuotes(m.provider, data.TrackedTickers())
 			}
@@ -232,8 +292,12 @@ func (m Model) View() string {
 	switch {
 	case m.initErr != nil:
 		body = renderConfigError(m.width, h, m.initErr)
+	case m.universeErr != nil:
+		body = renderConfigError(m.width, h, fmt.Errorf("couldn't get the list of NGX-listed tickers: %w", m.universeErr))
+	case m.discovering && needsMarketData[m.active]:
+		body = renderLoadingMsg(m.width, h, "Discovering NGX-listed tickers…")
 	case m.loading && needsMarketData[m.active]:
-		body = renderLoading(m.width, h)
+		body = renderLoadingMsg(m.width, h, "Fetching live NGX prices…")
 	default:
 		views := buildViews(m.snapshot)
 		switch m.active {
@@ -259,14 +323,14 @@ func (m Model) View() string {
 	return lipgloss.JoinVertical(lipgloss.Left, tabBar, body, footer)
 }
 
-func renderLoading(width, height int) string {
+func renderLoadingMsg(width, height int, msg string) string {
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(theme.Border).
 		Padding(1, 2).
 		Width(maxInt(width-2, 0)).
 		Height(maxInt(height-2, 0))
-	return box.Render(theme.Label.Render("Fetching live NGX prices from iTick…"))
+	return box.Render(theme.Label.Render(msg))
 }
 
 
@@ -293,6 +357,13 @@ func renderConfigError(width, height int, err error) string {
 func (m Model) freshnessBadge() string {
 	if m.initErr != nil {
 		return lipgloss.NewStyle().Foreground(theme.Negative).Render("● NOT CONFIGURED")
+	}
+	if m.universeErr != nil {
+		return lipgloss.NewStyle().Foreground(theme.Negative).Render("● NO DATA") +
+			theme.Label.Render(" — "+m.universeErr.Error()+" · r: retry")
+	}
+	if m.discovering {
+		return theme.Label.Render("● discovering tickers…")
 	}
 	if m.loading {
 		return theme.Label.Render("● fetching…")
